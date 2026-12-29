@@ -1,10 +1,10 @@
-name: Gerar videos - 100 por cento gratis
+name: Gerar videos - voz neural gratis (Kokoro)
 
 on:
   workflow_dispatch:
     inputs:
       modo:
-        description: 'dia (escolhido), todos (30 videos), diario (calculado)'
+        description: 'Escolha o que gerar'
         type: choice
         options:
           - dia
@@ -12,11 +12,18 @@ on:
           - diario
         default: dia
       dia:
-        description: 'Numero do dia, caso modo seja dia'
+        description: 'Dia do roteiro (1 a 30), quando modo = dia'
         type: number
         default: 1
+      voz:
+        description: 'Voz neural brasileira'
+        type: choice
+        options:
+          - masculina
+          - feminina
+        default: masculina
   schedule:
-    # 12 UTC = 09:00 em Rio Grande do Norte (UTC-03), pode atrasar.
+    # 12:00 UTC corresponde a 09:00 no Rio Grande do Norte (sem horario de verao).
     - cron: '0 12 * * *'
 
 permissions:
@@ -25,18 +32,22 @@ permissions:
 jobs:
   gerar-conteudo:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       START_DATE: '2027-01-01'
-      VOICE_ENGINE: auto
       VIDEO_WIDTH: '540'
       VIDEO_HEIGHT: '960'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      TOKENIZERS_PARALLELISM: 'false'
 
     steps:
       - name: Baixar arquivos do repositorio
         uses: actions/checkout@v4
 
-      - name: Localizar scripts e roteiros mesmo em pastas extras
+      - name: Localizar projeto mesmo com pastas adicionais
         shell: bash
         run: |
           set -euo pipefail
@@ -52,50 +63,113 @@ jobs:
             fi
           done
           if [[ -z "$projeto" ]]; then
-            echo '::error::Nao encontrei automacao/marketing_bot.py e conteudos/roteiros_30_dias.json na mesma pasta-base.'
-            echo 'Arquivos encontrados:'
-            find . -maxdepth 6 -type f \( -name 'marketing_bot.py' -o -name 'roteiros_30_dias.json' \) -print
+            echo '::error::Nao encontrei marketing_bot.py e roteiros_30_dias.json na mesma pasta-base.'
+            find . -maxdepth 7 -type f \( -name 'marketing_bot.py' -o -name 'roteiros_30_dias.json' \) -print
             exit 1
           fi
           echo "PROJECT_DIR=$projeto" >> "$GITHUB_ENV"
-          echo "Projeto localizado em: $projeto"
+          echo "Projeto encontrado: $projeto"
 
-      - name: Configurar Python
+      - name: Preparar Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Instalar ferramentas gratuitas
+      - name: Instalar voz neural gratuita e editor de video
         shell: bash
         run: |
-          set -e
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
-          python -m pip install -r "$PROJECT_DIR/automacao/requirements.txt"
-          # Opcional: voz Piper. Se falhar, o gerador usa espeak-ng.
-          python -m pip install 'piper-tts>=1.2,<2' || echo 'Piper indisponivel, usando espeak-ng.'
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg espeak-ng libsndfile1 fonts-dejavu-core
+          python -m pip install --upgrade pip
+          # Roda em CPU, sem depender de placa de video ou creditos pagos.
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.2,<3'
+          python -m pip install -r "$PROJECT_DIR/automacao/requirements.txt" 'kokoro>=0.9.4,<1' 'soundfile>=0.12,<1' 'numpy>=1.24,<3'
 
-      - name: Gerar video
+      - name: Gerar video com voz neural brasileira (sem eSpeak sintetico)
         shell: bash
         run: |
-          set -e
-          if [[ "${{ github.event_name }}" == 'schedule' ]]; then
-            python "$PROJECT_DIR/automacao/marketing_bot.py" --diario
-          elif [[ "${{ inputs.modo }}" == 'todos' ]]; then
-            python "$PROJECT_DIR/automacao/marketing_bot.py" --todos
-          elif [[ "${{ inputs.modo }}" == 'diario' ]]; then
-            python "$PROJECT_DIR/automacao/marketing_bot.py" --diario
+          set -euo pipefail
+          if [[ '${{ inputs.voz }}' == 'feminina' ]]; then
+            export KOKORO_VOICE='pf_dora'
           else
-            python "$PROJECT_DIR/automacao/marketing_bot.py" --dia "${{ inputs.dia }}"
+            export KOKORO_VOICE='pm_alex'
           fi
+          if [[ '${{ github.event_name }}' == 'schedule' ]]; then
+            modo='diario'
+          else
+            modo='${{ inputs.modo }}'
+          fi
+          dia='${{ inputs.dia }}'
+          python - "$PROJECT_DIR" "$modo" "$dia" <<'PYTHON'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
 
-      - name: Disponibilizar videos na aba Actions
+          projeto = Path(sys.argv[1]).resolve()
+          modo = sys.argv[2]
+          dia = sys.argv[3]
+          arquivo = projeto / 'automacao' / 'marketing_bot.py'
+          spec = importlib.util.spec_from_file_location('marketing_bot', arquivo)
+          bot = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bot)
+
+          motor = None
+          def narrar_com_voz_neural(roteiro, destino):
+              # Substitui so a narracao; mantem o gerador de imagens e videos existente.
+              import numpy as np
+              import soundfile as sf
+              from kokoro import KPipeline
+              global motor
+              if motor is None:
+                  print('Carregando Kokoro-82M (primeiro uso baixa o modelo gratuito)...', flush=True)
+                  motor = KPipeline(lang_code='p')
+              texto = roteiro['narration'].strip()
+              voz = os.environ.get('KOKORO_VOICE', 'pm_alex')
+              segmentos = []
+              for _, _, audio in motor(texto, voice=voz, speed=0.98):
+                  if audio is None:
+                      continue
+                  if hasattr(audio, 'detach'):
+                      audio = audio.detach().cpu().numpy()
+                  audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                  if audio.size:
+                      segmentos.append(audio)
+              if not segmentos:
+                  raise RuntimeError('Kokoro nao gerou audio. A execucao para sem retornar ao eSpeak.')
+              # Breve pausa entre segmentos para evitar leitura apressada.
+              silencio = np.zeros(int(24000 * 0.12), dtype=np.float32)
+              blocos = []
+              for indice, segmento in enumerate(segmentos):
+                  if indice:
+                      blocos.append(silencio)
+                  blocos.append(segmento)
+              destino.parent.mkdir(parents=True, exist_ok=True)
+              sf.write(str(destino), np.concatenate(blocos), 24000, subtype='PCM_16')
+              if destino.stat().st_size < 2000:
+                  raise RuntimeError('Narracao neural esta vazia; video nao sera aceito.')
+              print(f'Narracao neural Kokoro pronta: {voz}, {destino.stat().st_size} bytes', flush=True)
+              return destino
+
+          bot.create_voice = narrar_com_voz_neural
+          if modo == 'todos':
+              sys.argv = [str(arquivo), '--todos']
+          elif modo == 'diario':
+              sys.argv = [str(arquivo), '--diario']
+          else:
+              sys.argv = [str(arquivo), '--dia', str(dia or '1')]
+          bot.main()
+          PYTHON
+
+      - name: Disponibilizar video na aba Actions
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: videos-${{ github.run_id }}
+          name: video-voz-neural-${{ github.run_id }}
           path: |
             **/saida/dia_*/dia_*.mp4
+            **/saida/dia_*/narracao.wav
             **/saida/dia_*/legenda.txt
             **/saida/dia_*/roteiro.json
             **/saida/dia_*/resultado.json

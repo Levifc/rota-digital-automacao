@@ -1,0 +1,66 @@
+name: Gerar videos - 100 por cento gratis
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'dia (escolhido), todos (30 videos), diario (calculado)'
+        type: choice
+        options:
+          - dia
+          - todos
+          - diario
+        default: dia
+      dia:
+        description: 'Numero do dia, caso modo seja dia'
+        type: number
+        default: 1
+  schedule:
+    # 12 UTC = 09:00 no RN (UTC-03), horario aproximado, sem SLA.
+    - cron: '0 12 * * *'
+permissions:
+  contents: read
+jobs:
+  gerar-conteudo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      START_DATE: '2027-01-01'
+      VOICE_ENGINE: auto
+      VIDEO_WIDTH: '540'
+      VIDEO_HEIGHT: '960'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Instalar ferramentas livres
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+          python -m pip install -r automacao/requirements.txt
+          # Opcional: narrador neural gratuito. Se falhar, utiliza espeak-ng.
+          python -m pip install 'piper-tts>=1.2,<2' || echo 'Piper indisponivel; usando espeak-ng.'
+      - name: Gerar conteudo sem chave paga
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == 'schedule' ]]; then
+            python automacao/marketing_bot.py --diario
+          elif [[ "${{ inputs.modo }}" == 'todos' ]]; then
+            python automacao/marketing_bot.py --todos
+          elif [[ "${{ inputs.modo }}" == 'diario' ]]; then
+            python automacao/marketing_bot.py --diario
+          else
+            python automacao/marketing_bot.py --dia "${{ inputs.dia }}"
+          fi
+      - name: Deixar videos disponiveis na aba Actions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: videos-${{ github.run_id }}
+          path: |
+            saida/dia_*/dia_*.mp4
+            saida/dia_*/legenda.txt
+            saida/dia_*/roteiro.json
+            saida/dia_*/resultado.json
+          if-no-files-found: warn
+          retention-days: 7

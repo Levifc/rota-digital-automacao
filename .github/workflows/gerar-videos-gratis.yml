@@ -1,4 +1,5 @@
 name: Gerar videos - 100 por cento gratis
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,10 +16,12 @@ on:
         type: number
         default: 1
   schedule:
-    # 12 UTC = 09:00 no RN (UTC-03), horario aproximado, sem SLA.
+    # 12 UTC = 09:00 em Rio Grande do Norte (UTC-03), pode atrasar.
     - cron: '0 12 * * *'
+
 permissions:
   contents: read
+
 jobs:
   gerar-conteudo:
     runs-on: ubuntu-latest
@@ -28,39 +31,73 @@ jobs:
       VOICE_ENGINE: auto
       VIDEO_WIDTH: '540'
       VIDEO_HEIGHT: '960'
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Instalar ferramentas livres
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
-          python -m pip install -r automacao/requirements.txt
-          # Opcional: narrador neural gratuito. Se falhar, utiliza espeak-ng.
-          python -m pip install 'piper-tts>=1.2,<2' || echo 'Piper indisponivel; usando espeak-ng.'
-      - name: Gerar conteudo sem chave paga
+      - name: Baixar arquivos do repositorio
+        uses: actions/checkout@v4
+
+      - name: Localizar scripts e roteiros mesmo em pastas extras
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == 'schedule' ]]; then
-            python automacao/marketing_bot.py --diario
-          elif [[ "${{ inputs.modo }}" == 'todos' ]]; then
-            python automacao/marketing_bot.py --todos
-          elif [[ "${{ inputs.modo }}" == 'diario' ]]; then
-            python automacao/marketing_bot.py --diario
-          else
-            python automacao/marketing_bot.py --dia "${{ inputs.dia }}"
+          set -euo pipefail
+          projeto=''
+          for candidato in \
+            '.' \
+            'automacao_github_actions_gratis' \
+            'maquina_pronavenda_gratis' \
+            'maquina_vendas_pronavenda_100_gratis/maquina_pronavenda_gratis'; do
+            if [[ -f "$candidato/automacao/marketing_bot.py" && -f "$candidato/conteudos/roteiros_30_dias.json" ]]; then
+              projeto="$candidato"
+              break
+            fi
+          done
+          if [[ -z "$projeto" ]]; then
+            echo '::error::Nao encontrei automacao/marketing_bot.py e conteudos/roteiros_30_dias.json na mesma pasta-base.'
+            echo 'Arquivos encontrados:'
+            find . -maxdepth 6 -type f \( -name 'marketing_bot.py' -o -name 'roteiros_30_dias.json' \) -print
+            exit 1
           fi
-      - name: Deixar videos disponiveis na aba Actions
+          echo "PROJECT_DIR=$projeto" >> "$GITHUB_ENV"
+          echo "Projeto localizado em: $projeto"
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar ferramentas gratuitas
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+          python -m pip install -r "$PROJECT_DIR/automacao/requirements.txt"
+          # Opcional: voz Piper. Se falhar, o gerador usa espeak-ng.
+          python -m pip install 'piper-tts>=1.2,<2' || echo 'Piper indisponivel, usando espeak-ng.'
+
+      - name: Gerar video
+        shell: bash
+        run: |
+          set -e
+          if [[ "${{ github.event_name }}" == 'schedule' ]]; then
+            python "$PROJECT_DIR/automacao/marketing_bot.py" --diario
+          elif [[ "${{ inputs.modo }}" == 'todos' ]]; then
+            python "$PROJECT_DIR/automacao/marketing_bot.py" --todos
+          elif [[ "${{ inputs.modo }}" == 'diario' ]]; then
+            python "$PROJECT_DIR/automacao/marketing_bot.py" --diario
+          else
+            python "$PROJECT_DIR/automacao/marketing_bot.py" --dia "${{ inputs.dia }}"
+          fi
+
+      - name: Disponibilizar videos na aba Actions
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: videos-${{ github.run_id }}
           path: |
-            saida/dia_*/dia_*.mp4
-            saida/dia_*/legenda.txt
-            saida/dia_*/roteiro.json
-            saida/dia_*/resultado.json
+            **/saida/dia_*/dia_*.mp4
+            **/saida/dia_*/legenda.txt
+            **/saida/dia_*/roteiro.json
+            **/saida/dia_*/resultado.json
           if-no-files-found: warn
           retention-days: 7
